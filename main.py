@@ -1,7 +1,7 @@
 """Exact shortest paths in a directed graph with nonnegative weights."""
 import gc
 import os
-from heapq import heappop, heappush
+from heapq import heapify, heappop, heappush
 from itertools import islice
 
 gc.disable()
@@ -10,37 +10,8 @@ gc.disable()
 INF = 1 << 80
 
 
-def sparse_search(graph, start, targets, distance, marked, mask):
+def heap_search(graph, start, remaining, distance, marked, mask):
     push, pop = heappush, heappop
-    remaining = len(targets)
-    distance[start] = start
-    touched = [start]
-    queue = [start]
-    while queue:
-        key = pop(queue)
-        u = key & mask
-        if key != distance[u]:
-            continue
-        if marked[u]:
-            remaining -= 1
-            if not remaining:
-                break
-        base = key - u
-        for edge in graph[u]:
-            v = edge & mask
-            new = base + edge
-            old = distance[v]
-            if new < old:
-                if old == INF:
-                    touched.append(v)
-                distance[v] = new
-                push(queue, new)
-    return touched
-
-
-def heap_search(graph, start, targets, distance, marked, mask):
-    push, pop = heappush, heappop
-    remaining = len(targets)
     distance[start] = start
     queue = [start]
     while queue:
@@ -59,41 +30,25 @@ def heap_search(graph, start, targets, distance, marked, mask):
             if new < distance[v]:
                 distance[v] = new
                 push(queue, new)
-
-
-def bounded_search(graph, start, targets, distance, marked, mask, budget):
-    push, pop = heappush, heappop
-    remaining = len(targets)
-    distance[start] = start
-    queue = [start]
-    while queue:
-        key = pop(queue)
-        u = key & mask
-        if key != distance[u]:
-            continue
-        if marked[u]:
-            remaining -= 1
-            if not remaining:
-                return True
-        base = key - u
-        edges = graph[u]
-        budget[0] -= len(edges) + 1
-        if budget[0] < 0:
-            return False
-        for edge in edges:
-            v = edge & mask
-            new = base + edge
-            if new < distance[v]:
-                distance[v] = new
-                push(queue, new)
-    return True
 
 
 def terminal_search(graph, start, distance, mask):
     # Sink distances still get relaxed, but sinks never need to be expanded.
     push, pop = heappush, heappop
     distance[start] = start
-    queue = [start]
+    initial = graph[start]
+    if len(initial) >= 64:
+        # Build a wide first frontier in linear time.
+        queue = []
+        for key in initial:
+            v = key & mask
+            if key < distance[v]:
+                distance[v] = key
+                if graph[v]:
+                    queue.append(key)
+        heapify(queue)
+    else:
+        queue = [start]
     while queue:
         key = pop(queue)
         u = key & mask
@@ -109,107 +64,43 @@ def terminal_search(graph, start, distance, mask):
                     push(queue, new)
 
 
-def bucket_search(graph, start, targets, distance, marked, shift, mask):
-    # An edge weighs at most 127 here. Zero-weight relaxations extend the
-    # current bucket while its list iterator is still consuming it.
-    buckets = [[] for _ in range(128)]
-    bucket = buckets[0]
-    bucket.append(start)
-    distance[start] = start
-    pending = 1
-    remaining = len(targets)
-    current = 0
-    step = 1 << shift
-    empty_budget = max(1024, len(graph))
-    while pending:
-        if not bucket:
-            empty_budget -= 1
-            if not empty_budget:
-                return False
-        for u in bucket:
-            if current + u != distance[u]:
-                continue
-            if marked[u]:
-                remaining -= 1
-                if not remaining:
-                    return True
-            for edge in graph[u]:
-                v = edge & mask
-                new = current + edge
-                if new < distance[v]:
-                    distance[v] = new
-                    buckets[(new >> shift) & 127].append(v)
-                    pending += 1
-        pending -= len(bucket)
-        bucket.clear()
-        current += step
-        bucket = buckets[(current >> shift) & 127]
-    return True
+def load_adaptive():
+    # The official runner uses -P, so add the entrypoint's directory on demand.
+    import sys
+
+    directory = os.path.dirname(os.path.abspath(__file__))
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
+    import adaptive_paths
+
+    return adaptive_paths
 
 
-def reverse_graph(graph, mask):
-    reverse = [[] for _ in graph]
-    for u, edges in enumerate(graph):
-        for edge in edges:
-            v = edge & mask
-            reverse[v].append(edge - v + u)
-    return reverse
-
-
-def reverse_groups(graph, groups, mask):
-    # Consider reversing only when the number of search roots drops sharply.
-    if len(groups) <= 16:
-        return graph, groups, False
-    flipped = {}
-    for s, targets in groups.items():
-        for t, positions in targets.items():
-            if t not in flipped:
-                flipped[t] = {}
-                if len(flipped) * 4 > len(groups):
-                    return graph, groups, False
-            flipped[t][s] = positions
-    return reverse_graph(graph, mask), flipped, True
-
-
-def bidirectional(graph, reverse, s, t, n, mask, shift, budget):
-    forward_distance = [INF] * n
-    reverse_distance = [INF] * n
-    forward_distance[s], reverse_distance[t] = s, t
-    forward_queue, reverse_queue = [s], [t]
-    best = INF
-    remaining = n // 2
-    while forward_queue and reverse_queue:
-        forward_key, reverse_key = forward_queue[0], reverse_queue[0]
-        if (forward_key >> shift) + (reverse_key >> shift) >= best:
-            break
-        if forward_key <= reverse_key:
-            queue, adjacency = forward_queue, graph
-            distance, opposite = forward_distance, reverse_distance
+def solve_flat_groups(graph, groups, answers, n, shift, mask, small_weights):
+    # Flat query lists keep the common few-source case cheap to assemble.
+    # Target marking deduplicates the search without a dictionary per source.
+    blank = [INF] * n
+    for start, queries in groups.items():
+        distance = blank.copy()
+        if not small_weights and len(queries) * 8 >= n:
+            terminal_search(graph, start, distance, mask)
         else:
-            queue, adjacency = reverse_queue, reverse
-            distance, opposite = reverse_distance, forward_distance
-        key = heappop(queue)
-        u = key & mask
-        if key != distance[u]:
-            continue
-        edges = adjacency[u]
-        work = len(edges) + 1
-        remaining -= work
-        budget[0] -= work
-        if remaining < 0 or budget[0] < 0:
-            return None
-        base = key - u
-        for edge in edges:
-            v = edge & mask
-            new = base + edge
-            if new < distance[v]:
-                distance[v] = new
-                heappush(queue, new)
-                if opposite[v] != INF:
-                    candidate = (new >> shift) + (opposite[v] >> shift)
-                    if candidate < best:
-                        best = candidate
-    return best
+            marked = bytearray(n)
+            remaining = 0
+            for t, _ in queries:
+                if not marked[t]:
+                    marked[t] = 1
+                    remaining += 1
+            if small_weights and remaining >= 16:
+                if not load_adaptive().bucket_search(graph, start, remaining, distance, marked, shift, mask):
+                    distance = blank.copy()
+                    heap_search(graph, start, remaining, distance, marked, mask)
+            else:
+                heap_search(graph, start, remaining, distance, marked, mask)
+        for t, index in queries:
+            key = distance[t]
+            if key != INF:
+                answers[index] = str(key >> shift)
 
 
 def solve(data, allow_reverse=True):
@@ -235,7 +126,6 @@ def solve(data, allow_reverse=True):
     shift = (n - 1).bit_length()
     mask = (1 << shift) - 1
     graph = [[] for _ in range(n)]
-    incoming = bytearray(n)
     edge_tokens = islice(tokens, 3 * m)
     small_weights = True
     weighted_edges = zip(edge_tokens, edge_tokens, edge_tokens)
@@ -243,96 +133,50 @@ def solve(data, allow_reverse=True):
     for u, v, weight in weighted_edges:
         if u != v:
             graph[u].append((weight << shift) | v)
-            incoming[v] = 1
             if weight >= 128:
                 small_weights = False
                 break
     for u, v, weight in weighted_edges:
         if u != v:
             graph[u].append((weight << shift) | v)
-            incoming[v] = 1
 
     if repeated is None:
-        pairs = zip(tokens, tokens)
+        answers = ['-1'] * q
+        flat = {}
+        for index, (s, t) in enumerate(zip(tokens, tokens)):
+            if s == t:
+                answers[index] = '0'
+            elif graph[s]:
+                flat.setdefault(s, []).append((t, index))
+        if len(flat) <= 16:
+            solve_flat_groups(graph, flat, answers, n, shift, mask, small_weights)
+            return '\n'.join(answers)
+        groups = {}
+        for s, queries in flat.items():
+            targets = {}
+            for t, index in queries:
+                targets.setdefault(t, []).append(index)
+            groups[s] = targets
     else:
-        pairs = (map(int, row.split()) for row in repeated)
-    answers = ['-1'] * (q if repeated is None else len(repeated))
-    groups = {}
-    for index, (s, t) in enumerate(pairs):
-        if s == t:
-            answers[index] = '0'
-        elif graph[s] and incoming[t]:
-            if s not in groups:
-                groups[s] = {}
-            targets = groups[s]
-            if t in targets:
-                targets[t].append(index)
-            else:
-                targets[t] = [index]
+        answers = ['-1'] * len(repeated)
+        groups = {}
+        for index, row in enumerate(repeated):
+            s, t = map(int, row.split())
+            if s == t:
+                answers[index] = '0'
+            elif graph[s]:
+                groups.setdefault(s, {})[t] = [index]
 
-    if groups and repeated is not None and n >= 1024 and len(repeated) <= 96:
-        pair_budget = [2 * n]
-        reverse = reverse_graph(graph, mask)
-        for s, targets in list(groups.items()):
-            if pair_budget[0] <= 0:
-                break
-            for t, positions in list(targets.items()):
-                best = bidirectional(graph, reverse, s, t, n, mask, shift, pair_budget)
-                if best is None:
-                    break
-                if best != INF:
-                    value = str(best)
-                    for index in positions:
-                        answers[index] = value
-                del targets[t]
-            if not targets:
-                del groups[s]
-
-    if allow_reverse:
-        graph, groups, reversed_search = reverse_groups(graph, groups, mask)
-    else:
-        reversed_search = False
-    budget = [min(160000, 2 * (n + m))] if reversed_search else None
-    reused = len(groups) > 16
-    distance = [INF] * n
-    marked = bytearray(n)
-    for start, targets in groups.items():
-        if not reused:
-            distance = [INF] * n
-        full_search = (not reused and not reversed_search and not small_weights
-                       and len(targets) * 8 >= n)
-        if not full_search:
-            for t in targets:
-                marked[t] = 1
-        if reversed_search:
-            distance = [INF] * n if reused else distance
-            if not bounded_search(graph, start, targets, distance, marked, mask, budget):
-                return solve(data, False)
-        elif reused:
-            touched = sparse_search(graph, start, targets, distance, marked, mask)
-        elif small_weights and len(targets) >= 16:
-            if not bucket_search(graph, start, targets, distance, marked, shift, mask):
-                distance = [INF] * n
-                heap_search(graph, start, targets, distance, marked, mask)
-        elif full_search:
-            terminal_search(graph, start, distance, mask)
-        else:
-            heap_search(graph, start, targets, distance, marked, mask)
-        for t, positions in targets.items():
-            if not full_search:
-                marked[t] = 0
-            key = distance[t]
-            if key != INF:
-                value = str(key >> shift)
-                for index in positions:
-                    answers[index] = value
-        if reused and not reversed_search:
-            for u in touched:
-                distance[u] = INF
+    result = load_adaptive().finish(
+        graph, groups, answers, n, m, shift, mask, small_weights, repeated, allow_reverse,
+        heap_search, terminal_search,
+    )
+    if result is None:
+        return solve(data, False)
     if repeated is not None:
-        by_row = dict(zip(repeated, answers))
+        by_row = dict(zip(repeated, result))
         return '\n'.join(map(by_row.__getitem__, query_rows))
-    return '\n'.join(answers)
+    return '\n'.join(result)
 
 
 def main():
